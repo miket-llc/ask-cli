@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck jq
+      - name: Shellcheck
+        run: shellcheck bin/ask install.sh uninstall.sh tests/smoke.sh
+      - name: Smoke test (offline)
+        run: tests/smoke.sh

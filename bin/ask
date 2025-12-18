@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+
+die() {
+  echo "[$SCRIPT_NAME] $*" >&2
+  exit 4
+}
+
+usage() {
+  cat <<'EOF'
+ask - lightweight chat CLI for LiteLLM-compatible endpoints
+
+Usage:
+  ask [options] [prompt...]
+  echo "hello" | ask [options] ["prompt hint"]
+
+Options:
+  -m, --model <model>       Override model for this request
+  -u, --base-url <url>      Override base URL (default env ASK_BASE_URL)
+      --list-models         List available model IDs
+      --print-config        Show resolved configuration
+      --json                Print raw JSON response
+      --timeout <secs>      Override timeout seconds
+      --max-tokens <n>      Override max tokens
+      --temperature <f>     Override temperature
+  -h, --help                Show this help
+
+Exit codes:
+  2 usage | 3 missing dependency | 4 http/parse error
+EOF
+}
+
+print_usage_and_exit() {
+  usage
+  exit 2
+}
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "[$SCRIPT_NAME] missing dependency: $1" >&2
+    return 1
+  fi
+}
+
+normalize_base_url() {
+  local url="$1"
+  while [[ "$url" == */ ]]; do
+    url="${url%/}"
+  done
+  echo "$url"
+}
+
+json_escape() {
+  jq -Rs . <<<"$1"
+}
+
+detect_prompt() {
+  if [[ "$#" -gt 0 ]]; then
+    printf '%s' "$*"
+    return
+  fi
+
+  if [[ ! -t 0 ]]; then
+    cat
+    return
+  fi
+
+  print_usage_and_exit
+}
+
+print_config() {
+  cat <<EOF
+ASK_BASE_URL=$BASE_URL
+ASK_MODEL=$MODEL
+ASK_TIMEOUT_SECS=$TIMEOUT_SECS
+ASK_MAX_TOKENS=$MAX_TOKENS
+ASK_TEMPERATURE=$TEMPERATURE
+ASK_SYSTEM=${ASK_SYSTEM:-}
+ASK_API_KEY=$( [[ -n "${ASK_API_KEY:-}" ]] && printf '<set>' )
+EOF
+}
+
+perform_curl() {
+  local method="$1" url="$2" body="$3"
+
+  if [[ -n "${ASK_FAKE_RESPONSE_FILE:-}" ]]; then
+    if [[ ! -f "$ASK_FAKE_RESPONSE_FILE" ]]; then
+      die "ASK_FAKE_RESPONSE_FILE not found: $ASK_FAKE_RESPONSE_FILE"
+    fi
+    cat "$ASK_FAKE_RESPONSE_FILE"
+    return 0
+  fi
+
+  local auth_header=()
+  if [[ -n "${ASK_API_KEY:-}" ]]; then
+    auth_header=(-H "Authorization: Bearer ${ASK_API_KEY}")
+  fi
+
+  local response http_code
+  response="$(curl -sS -w '%{http_code}' -X "$method" \
+    -H 'Content-Type: application/json' \
+    "${auth_header[@]}" \
+    --data "$body" \
+    --max-time "$TIMEOUT_SECS" \
+    "$url")" || die "curl failed"
+
+  http_code="${response: -3}"
+  body="${response::-3}"
+
+  if [[ "$http_code" != 2* ]]; then
+    echo "[$SCRIPT_NAME] http $http_code error" >&2
+    echo "$body" >&2
+    exit 4
+  fi
+
+  printf '%s' "$body"
+}
+
+perform_get() {
+  local url="$1"
+
+  if [[ -n "${ASK_FAKE_RESPONSE_FILE:-}" ]]; then
+    if [[ ! -f "$ASK_FAKE_RESPONSE_FILE" ]]; then
+      die "ASK_FAKE_RESPONSE_FILE not found: $ASK_FAKE_RESPONSE_FILE"
+    fi
+    cat "$ASK_FAKE_RESPONSE_FILE"
+    return 0
+  fi
+
+  local auth_header=()
+  if [[ -n "${ASK_API_KEY:-}" ]]; then
+    auth_header=(-H "Authorization: Bearer ${ASK_API_KEY}")
+  fi
+
+  local response http_code
+  response="$(curl -sS -w '%{http_code}' -X GET \
+    -H 'Accept: application/json' \
+    "${auth_header[@]}" \
+    --max-time "$TIMEOUT_SECS" \
+    "$url")" || die "curl failed"
+
+  http_code="${response: -3}"
+  local body="${response::-3}"
+
+  if [[ "$http_code" != 2* ]]; then
+    echo "[$SCRIPT_NAME] http $http_code error" >&2
+    echo "$body" >&2
+    exit 4
+  fi
+
+  printf '%s' "$body"
+}
+
+list_models() {
+  local url="${BASE_URL}/v1/models"
+  local json
+  json="$(perform_get "$url")"
+  echo "$json" | jq -r '.data[]?.id' || die "invalid JSON from /v1/models"
+}
+
+call_chat() {
+  local prompt="$1"
+  local prompt_json system_json messages body
+
+  prompt_json="$(json_escape "$prompt")"
+  if [[ -n "${ASK_SYSTEM:-}" ]]; then
+    system_json="$(json_escape "$ASK_SYSTEM")"
+    messages="[{\"role\":\"system\",\"content\":${system_json}},{\"role\":\"user\",\"content\":${prompt_json}}]"
+  else
+    messages="[{\"role\":\"user\",\"content\":${prompt_json}}]"
+  fi
+
+  body=$(cat <<EOF
+{
+  "model": "$MODEL",
+  "messages": $messages,
+  "max_tokens": $MAX_TOKENS,
+  "temperature": $TEMPERATURE
+}
+EOF
+)
+
+  local url="${BASE_URL}/v1/chat/completions"
+  local json
+  json="$(perform_curl POST "$url" "$body")"
+
+  if [[ "$PRINT_JSON" == "1" ]]; then
+    printf '%s\n' "$json"
+    return
+  fi
+
+  echo "$json" | jq -r '.choices[0].message.content // empty' || die "invalid JSON response"
+}
+
+main() {
+  local -a PROMPT_ARGS=()
+  local MODEL="${ASK_MODEL:-gpt-4o-mini}"
+  local BASE_URL_RAW="${ASK_BASE_URL:-http://localhost:4000}"
+  local BASE_URL
+  BASE_URL="$(normalize_base_url "$BASE_URL_RAW")"
+  local TIMEOUT_SECS="${ASK_TIMEOUT_SECS:-60}"
+  local MAX_TOKENS="${ASK_MAX_TOKENS:-512}"
+  local TEMPERATURE="${ASK_TEMPERATURE:-0.2}"
+  local PRINT_JSON=0
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -m|--model)
+        [[ $# -ge 2 ]] || print_usage_and_exit
+        MODEL="$2"
+        shift 2
+        ;;
+      -u|--base-url)
+        [[ $# -ge 2 ]] || print_usage_and_exit
+        BASE_URL="$(normalize_base_url "$2")"
+        shift 2
+        ;;
+      --list-models)
+        ACTION="list"
+        shift
+        ;;
+      --print-config)
+        ACTION="config"
+        shift
+        ;;
+      --json)
+        PRINT_JSON=1
+        shift
+        ;;
+      --timeout)
+        [[ $# -ge 2 ]] || print_usage_and_exit
+        TIMEOUT_SECS="$2"
+        shift 2
+        ;;
+      --max-tokens)
+        [[ $# -ge 2 ]] || print_usage_and_exit
+        MAX_TOKENS="$2"
+        shift 2
+        ;;
+      --temperature)
+        [[ $# -ge 2 ]] || print_usage_and_exit
+        TEMPERATURE="$2"
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        print_usage_and_exit
+        ;;
+      *)
+        PROMPT_ARGS+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ "${ACTION:-}" == "config" ]]; then
+    print_config
+    exit 0
+  fi
+
+  require_cmd curl || { echo "Install curl and retry." >&2; exit 3; }
+  require_cmd jq || { echo "Install jq (https://stedolan.github.io/jq/) and retry." >&2; exit 3; }
+
+  if [[ "${ACTION:-}" == "list" ]]; then
+    list_models
+    exit 0
+  fi
+
+  local prompt
+  prompt="$(detect_prompt "${PROMPT_ARGS[@]+"${PROMPT_ARGS[@]}"}")"
+
+  call_chat "$prompt"
+}
+
+main "$@"
