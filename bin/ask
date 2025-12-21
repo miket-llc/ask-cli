@@ -191,7 +191,17 @@ EOF
     return
   fi
 
-  echo "$json" | jq -r '.choices[0].message.content // empty' || die "invalid JSON response"
+  local content
+  if ! content="$(echo "$json" | jq -er '.choices[0].message.content // empty')"; then
+    die "invalid JSON response"
+  fi
+
+  if [[ -z "$content" ]]; then
+    echo "[$SCRIPT_NAME] empty response (no message content). Use --json to inspect." >&2
+    exit 4
+  fi
+
+  printf '%s\n' "$content"
 }
 
 main() {
